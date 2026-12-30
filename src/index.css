@@ -1,0 +1,131 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-display: 'Space Grotesk', 'DM Sans', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --color-bg-primary: #ffffff;
+  --color-bg-secondary: #f8f5ff;
+  --color-border-card: #ede9fe;
+  --color-text-heading: #280659;
+  --color-text-body: #4b3f6b;
+  --color-brand-primary: #7b2cbf;
+  --color-brand-violet: #4a148c;
+  --color-brand-lavender: #a855f7;
+  --color-brand-magenta: #ec4899;
+  --gradient-brand: linear-gradient(135deg, #4a148c 0%, #7b2cbf 45%, #a855f7 75%, #ec4899 100%);
+}
+
+@layer base {
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar {
+    display: none;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    color: var(--color-text-body);
+    background-color: var(--color-bg-primary);
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    color: var(--color-text-heading);
+    letter-spacing: -0.025em;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.025em;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 5.5s ease-in-out infinite;
+}
+
+.animate-fade-in-up {
+  animation: fadeInUp 0.65s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@layer utilities {
+  .text-gradient {
+    background-image: var(--gradient-brand);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .bg-gradient-brand {
+    background-image: var(--gradient-brand);
+  }
+
+  .border-gradient-brand {
+    border: 1.5px solid transparent;
+    background:
+      linear-gradient(#ffffff, #ffffff) padding-box,
+      var(--gradient-brand) border-box;
+  }
+
+  /* Signature editorial dot pattern (inspired by Cadence / Trinity Hack) */
+  .bg-dot-editorial {
+    background-image: radial-gradient(rgba(123, 44, 191, 0.16) 1px, transparent 1px);
+    background-size: 24px 24px;
+    mask-image: radial-gradient(ellipse 85% 75% at 50% 20%, #000 45%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 85% 75% at 50% 20%, #000 45%, transparent 100%);
+  }
+
+  .tactile-card {
+    background-color: #ffffff;
+    border: 1px solid #ede9fe;
+    box-shadow: 0 1px 2px rgba(40, 6, 89, 0.04);
+  }
+
+  .tactile-card-hover {
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease,
+      box-shadow 0.22s ease;
+  }
+
+  .tactile-card-hover:hover {
+    transform: translateY(-3px);
+    border-color: #d8b4fe;
+    box-shadow: 0 16px 36px -14px rgba(74, 20, 140, 0.14);
+  }
+}
