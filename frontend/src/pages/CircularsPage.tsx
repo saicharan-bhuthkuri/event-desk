@@ -106,8 +106,32 @@ export function CircularsPage({ circulars }: CircularsPageProps) {
       <section className="mx-auto max-w-6xl px-4 pt-12 sm:px-6 lg:px-8">
         <div className="space-y-4">
           {filtered.length === 0 ? (
-            <div className="rounded-3xl border border-dashed border-brand-border py-14 text-center text-sm text-brand-body">
-              No circulars match your search.
+            <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-brand-lavender/50 bg-brand-surface/45 px-6 py-16 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-brand-primary shadow-sm ring-1 ring-brand-border">
+                <FileText className="h-6 w-6" />
+              </div>
+              <h2 className="mt-5 font-display text-xl font-bold text-brand-heading">
+                {circulars.length === 0
+                  ? 'No circulars published yet'
+                  : 'No matching circulars found'}
+              </h2>
+              <p className="mt-2 max-w-md text-sm text-brand-body">
+                {circulars.length === 0
+                  ? 'Official announcements, schedule updates, results, and guidelines published from the Admin Console will appear here live.'
+                  : 'Try adjusting your search query or switching back to all categories.'}
+              </p>
+              {circulars.length > 0 && (query || category !== 'All') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery('');
+                    setCategory('All');
+                  }}
+                  className="mt-5 rounded-xl border border-brand-border bg-white px-4 py-2 text-xs font-semibold text-brand-heading shadow-sm hover:bg-brand-surface"
+                >
+                  Clear filters
+                </button>
+              )}
             </div>
           ) : (
             filtered.map((c) => (

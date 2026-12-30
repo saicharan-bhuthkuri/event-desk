@@ -112,7 +112,7 @@ export function Hero({ onOpenContact, onExploreFeatures }: HeroProps) {
               <span>Built for on-site check-in desks &amp; online events</span>
             </div>
 
-            <h1 className="animate-fade-in-up mt-6 font-display text-4xl font-bold tracking-[-0.03em] text-brand-heading [animation-delay:80ms] sm:text-5xl lg:text-[3.65rem] lg:leading-[1.08]">
+            <h1 className="animate-fade-in-up mt-5 font-display text-[2.1rem] font-bold leading-[1.09] tracking-[-0.03em] text-brand-heading [animation-delay:80ms] sm:mt-6 sm:text-5xl lg:text-[3.65rem] lg:leading-[1.08]">
               Orchestrate every event,
               <br />
               from{' '}

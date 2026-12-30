@@ -8,6 +8,7 @@ import { CallToAction } from './components/CallToAction';
 import { Footer } from './components/Footer';
 import { EventsPage } from './pages/EventsPage';
 import { EventDetailPage } from './pages/EventDetailPage';
+import { EventRegistrationPage } from './pages/EventRegistrationPage';
 import { CircularsPage } from './pages/CircularsPage';
 import { VerifyPage } from './pages/VerifyPage';
 import { FeaturesPage } from './pages/FeaturesPage';
@@ -27,14 +28,24 @@ import { ContactPage } from './pages/ContactPage';
 import { GetStartedPage } from './pages/GetStartedPage';
 import { LegalPage } from './pages/LegalPage';
 import {
-  INITIAL_CIRCULARS,
-  INITIAL_CREDENTIALS,
-  INITIAL_EVENTS,
   type CircularItem,
   type DemoUser,
   type EventItem,
   type VerifiedCredential,
 } from './data/platformData';
+import {
+  createEventApi,
+  deleteEventApi,
+  fetchCircularsApi,
+  fetchCredentialsApi,
+  fetchEventsApi,
+  fetchMeApi,
+  getStoredToken,
+  logoutApi,
+  setStoredToken,
+  toDemoUser,
+  updateEventApi,
+} from './lib/api';
 import {
   parseRouteFromHash,
   routeToHash,
@@ -45,13 +56,12 @@ import {
 export default function App() {
   const [parsed, setParsed] = useState<ParsedRoute>(() => parseRouteFromHash());
   const [user, setUser] = useState<DemoUser | null>(null);
-  const [events, setEvents] = useState<EventItem[]>(INITIAL_EVENTS);
-  const [circulars, setCirculars] = useState<CircularItem[]>(INITIAL_CIRCULARS);
-  const [credentials, setCredentials] =
-    useState<VerifiedCredential[]>(INITIAL_CREDENTIALS);
-  const [registeredSlugs, setRegisteredSlugs] = useState<string[]>([
-    'live-desk-operations-bootcamp',
-  ]);
+  const [events, setEvents] = useState<EventItem[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(true);
+  const [eventsError, setEventsError] = useState('');
+  const [circulars, setCirculars] = useState<CircularItem[]>([]);
+  const [credentials, setCredentials] = useState<VerifiedCredential[]>([]);
+  const [registeredSlugs, setRegisteredSlugs] = useState<string[]>([]);
 
   const navigate = useCallback((next: PageRoute, param?: string) => {
     const hash = routeToHash(next, param);
@@ -71,21 +81,107 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  const refreshEvents = useCallback(async () => {
+    setEventsLoading(true);
+    setEventsError('');
+    try {
+      const apiEvents = await fetchEventsApi();
+      setEvents(apiEvents);
+    } catch (err) {
+      setEventsError(
+        err instanceof Error ? err.message : 'Unable to load events from database.'
+      );
+    } finally {
+      setEventsLoading(false);
+    }
+  }, []);
+
+  // Hydrate auth session, events, circulars, and credentials dynamically from Turso API
+  useEffect(() => {
+    void refreshEvents();
+
+    void fetchCircularsApi()
+      .then((apiCirculars) => setCirculars(apiCirculars))
+      .catch(() => setCirculars([]));
+
+    if (getStoredToken()) {
+      void fetchMeApi()
+        .then(({ user: me }) => {
+          setUser(toDemoUser(me));
+          if (me.role === 'admin' || me.role === 'developer') {
+            void fetchCredentialsApi()
+              .then((apiCreds) => setCredentials(apiCreds))
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          setStoredToken(null);
+        });
+    }
+  }, [refreshEvents]);
+
   const handleLogin = (loggedUser: DemoUser) => {
     setUser(loggedUser);
-    navigate(loggedUser.role === 'admin' ? 'admin' : 'dashboard');
+    if (loggedUser.role === 'admin' || loggedUser.role === 'developer') {
+      void fetchCredentialsApi()
+        .then((apiCreds) => setCredentials(apiCreds))
+        .catch(() => {});
+    }
+    navigate(loggedUser.role === 'participant' ? 'dashboard' : 'admin');
   };
 
   const handleLogout = () => {
+    void logoutApi().catch(() => {});
+    setStoredToken(null);
     setUser(null);
     navigate('home');
   };
 
-  const handleRegisterEvent = (slug: string) => {
-    setRegisteredSlugs((prev) =>
-      prev.includes(slug) ? prev : [...prev, slug]
-    );
+  const handleCreateEvent = async (ev: EventItem): Promise<void> => {
+    await createEventApi(ev);
+    await refreshEvents();
   };
+
+  const handleUpdateEvent = async (slug: string, ev: EventItem): Promise<void> => {
+    await updateEventApi(slug, ev);
+    await refreshEvents();
+  };
+
+  const handleDeleteEvent = async (slug: string): Promise<void> => {
+    await deleteEventApi(slug);
+    await refreshEvents();
+  };
+
+  // Standalone full-screen portals (no public Navbar or Footer)
+  if (
+    parsed.route === 'admin' &&
+    (user?.role === 'admin' || user?.role === 'developer')
+  ) {
+    return (
+      <AdminPage
+        user={user}
+        events={events}
+        onCreateEvent={handleCreateEvent}
+        onUpdateEvent={handleUpdateEvent}
+        onDeleteEvent={handleDeleteEvent}
+        onNavigate={navigate}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  if (parsed.route === 'dashboard' && user) {
+    return (
+      <DashboardPage
+        user={user}
+        events={events}
+        registeredSlugs={registeredSlugs}
+        credentials={credentials}
+        onNavigate={navigate}
+        onLogout={handleLogout}
+      />
+    );
+  }
 
   const renderPage = () => {
     switch (parsed.route) {
@@ -93,17 +189,56 @@ export default function App() {
         return (
           <EventsPage
             events={events}
+            loading={eventsLoading}
+            error={eventsError}
             onSelectEvent={(slug) => navigate('event-detail', slug)}
+            onRegisterEvent={(slug) => navigate('event-register', slug)}
           />
         );
       case 'event-detail': {
-        const found = events.find((e) => e.slug === parsed.param) ?? events[0];
+        const found = events.find((e) => e.slug === parsed.param);
+        if (!found) {
+          return (
+            <EventsPage
+              events={events}
+              loading={eventsLoading}
+              error={eventsError || 'Event not found in database.'}
+              onSelectEvent={(slug) => navigate('event-detail', slug)}
+              onRegisterEvent={(slug) => navigate('event-register', slug)}
+            />
+          );
+        }
         return (
           <EventDetailPage
             event={found}
             isRegistered={registeredSlugs.includes(found.slug)}
-            onRegister={handleRegisterEvent}
+            onRegister={(slug) => navigate('event-register', slug)}
             onBack={() => navigate('events')}
+          />
+        );
+      }
+      case 'event-register': {
+        const found = events.find((e) => e.slug === parsed.param);
+        if (!found) {
+          return (
+            <EventsPage
+              events={events}
+              loading={eventsLoading}
+              error={eventsError || 'Event not found in database.'}
+              onSelectEvent={(slug) => navigate('event-detail', slug)}
+              onRegisterEvent={(slug) => navigate('event-register', slug)}
+            />
+          );
+        }
+        return (
+          <EventRegistrationPage
+            event={found}
+            onBack={() => navigate('event-detail', found.slug)}
+            onSuccess={(slug) =>
+              setRegisteredSlugs((prev) =>
+                prev.includes(slug) ? prev : [...prev, slug]
+              )
+            }
           />
         );
       }
@@ -124,37 +259,9 @@ export default function App() {
       case 'workflow':
         return <WorkflowPage onNavigate={navigate} />;
       case 'login':
-        return <LoginPage onLogin={handleLogin} />;
       case 'dashboard':
-        if (!user) return <LoginPage onLogin={handleLogin} />;
-        return (
-          <DashboardPage
-            user={user}
-            events={events}
-            registeredSlugs={registeredSlugs}
-            credentials={credentials}
-            onNavigate={navigate}
-            onLogout={handleLogout}
-          />
-        );
       case 'admin':
-        if (!user || user.role !== 'admin') {
-          return <LoginPage onLogin={handleLogin} />;
-        }
-        return (
-          <AdminPage
-            user={user}
-            events={events}
-            circulars={circulars}
-            credentials={credentials}
-            onCreateEvent={(ev) => setEvents((prev) => [ev, ...prev])}
-            onPublishCircular={(cir) => setCirculars((prev) => [cir, ...prev])}
-            onIssueCredential={(cred) =>
-              setCredentials((prev) => [cred, ...prev])
-            }
-            onLogout={handleLogout}
-          />
-        );
+        return <LoginPage onLogin={handleLogin} />;
       case 'gallery':
         return <GalleryPage onNavigate={navigate} />;
       case 'partners':

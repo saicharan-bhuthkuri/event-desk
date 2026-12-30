@@ -2,11 +2,13 @@ import { useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Loader2,
   QrCode,
   Search,
   ShieldCheck,
 } from 'lucide-react';
 import type { VerifiedCredential } from '../data/platformData';
+import { verifyCredentialApi } from '../lib/api';
 
 interface VerifyPageProps {
   credentials: VerifiedCredential[];
@@ -15,22 +17,37 @@ interface VerifyPageProps {
 export function VerifyPage({ credentials }: VerifyPageProps) {
   const [inputId, setInputId] = useState('');
   const [searchedId, setSearchedId] = useState<string | null>(null);
+  const [result, setResult] = useState<VerifiedCredential | null>(null);
+  const [loading, setLoading] = useState(false);
 
-  const match = searchedId
-    ? credentials.find(
-        (c) => c.id.toLowerCase() === searchedId.trim().toLowerCase()
-      ) ?? null
-    : null;
+  const runVerify = async (rawId: string) => {
+    const clean = rawId.trim();
+    if (!clean) return;
+    setSearchedId(clean);
+    setLoading(true);
+    try {
+      const apiMatch = await verifyCredentialApi(clean);
+      if (apiMatch) {
+        setResult(apiMatch);
+      } else {
+        const local =
+          credentials.find((c) => c.id.toLowerCase() === clean.toLowerCase()) ??
+          null;
+        setResult(local);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!inputId.trim()) return;
-    setSearchedId(inputId.trim());
+    void runVerify(inputId);
   };
 
   const quickTry = (id: string) => {
     setInputId(id);
-    setSearchedId(id);
+    void runVerify(id);
   };
 
   return (
@@ -46,11 +63,10 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-base text-brand-body">
             Employers, colleges, and participants can enter any Event Desk
-            credential ID below to confirm its authenticity instantly.
+            credential ID below to confirm its authenticity live against Turso.
           </p>
         </div>
 
-        {/* Verification Form */}
         <form
           onSubmit={handleSubmit}
           className="mx-auto mt-10 flex max-w-2xl flex-col gap-3 rounded-3xl border border-brand-border bg-white p-4 shadow-elevated sm:flex-row"
@@ -68,14 +84,18 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
           </div>
           <button
             type="submit"
-            className="inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-brand px-7 py-3 text-sm font-bold text-white shadow-glow hover:opacity-95"
+            disabled={loading}
+            className="inline-flex items-center justify-center gap-2 rounded-2xl bg-gradient-brand px-7 py-3 text-sm font-bold text-white shadow-glow hover:opacity-95 disabled:opacity-60"
           >
-            <QrCode className="h-4 w-4" />
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <QrCode className="h-4 w-4" />
+            )}
             Verify ID
           </button>
         </form>
 
-        {/* Sample IDs for quick testing */}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
           <span className="text-brand-body">Try sample ID:</span>
           {credentials.slice(0, 3).map((c) => (
@@ -90,20 +110,19 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
           ))}
         </div>
 
-        {/* Result Card */}
-        {searchedId && (
+        {searchedId && !loading && (
           <div className="mx-auto mt-10 max-w-2xl">
-            {match ? (
+            {result ? (
               <div className="overflow-hidden rounded-3xl border border-emerald-200 bg-white shadow-elevated">
                 <div className="flex items-center justify-between bg-emerald-600 px-6 py-4 text-white">
                   <div className="flex items-center gap-2.5">
                     <CheckCircle2 className="h-5 w-5" />
                     <span className="font-display text-base font-bold">
-                      Verified Authentic {match.kind}
+                      Verified Authentic {result.kind}
                     </span>
                   </div>
                   <span className="rounded-full bg-white/20 px-3 py-0.5 font-mono text-[11px] font-semibold uppercase">
-                    {match.status}
+                    {result.status}
                   </span>
                 </div>
 
@@ -113,7 +132,7 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
                       Credential ID
                     </div>
                     <div className="mt-1 font-mono text-sm font-bold text-brand-primary">
-                      {match.id}
+                      {result.id}
                     </div>
                   </div>
                   <div>
@@ -121,7 +140,7 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
                       Issued Date
                     </div>
                     <div className="mt-1 text-sm font-semibold text-brand-heading">
-                      {match.issuedDate}
+                      {result.issuedDate}
                     </div>
                   </div>
                   <div>
@@ -129,7 +148,7 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
                       Recipient Name
                     </div>
                     <div className="mt-1 font-display text-lg font-bold text-brand-heading">
-                      {match.holderName}
+                      {result.holderName}
                     </div>
                   </div>
                   <div>
@@ -137,14 +156,15 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
                       Program / Role
                     </div>
                     <div className="mt-1 text-sm font-semibold text-brand-heading">
-                      {match.program}
+                      {result.program}
                     </div>
                     <div className="text-xs text-brand-body">
-                      {match.roleOrAward}
+                      {result.roleOrAward}
                     </div>
                   </div>
-                  <div className="sm:col-span-2 border-t border-brand-border pt-4 text-xs text-brand-body">
-                    Issued by <strong className="text-brand-heading">{match.issuer}</strong>
+                  <div className="border-t border-brand-border pt-4 text-xs text-brand-body sm:col-span-2">
+                    Issued by{' '}
+                    <strong className="text-brand-heading">{result.issuer}</strong>
                   </div>
                 </div>
               </div>
@@ -157,15 +177,7 @@ export function VerifyPage({ credentials }: VerifyPageProps) {
                   </h2>
                   <p className="mt-1 text-sm text-rose-800/85">
                     We could not locate a certificate or offer letter with ID{' '}
-                    <strong className="font-mono">{searchedId}</strong>. Double-check
-                    the code or email{' '}
-                    <a
-                      href="mailto:event.desk.official@gmail.com"
-                      className="font-semibold underline"
-                    >
-                      event.desk.official@gmail.com
-                    </a>
-                    .
+                    <strong className="font-mono">{searchedId}</strong>.
                   </p>
                 </div>
               </div>

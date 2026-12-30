@@ -1,6 +1,8 @@
 node_modules
 dist
 dist-ssr
+.vite
+backend/uploads
 *.local
 *.tsbuildinfo
 .DS_Store

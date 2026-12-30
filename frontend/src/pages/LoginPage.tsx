@@ -1,6 +1,12 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, ShieldCheck, User } from 'lucide-react';
+import { ArrowRight, Loader2, ShieldCheck, User } from 'lucide-react';
 import type { DemoUser } from '../data/platformData';
+import {
+  loginApi,
+  registerApi,
+  setStoredToken,
+  toDemoUser,
+} from '../lib/api';
 
 interface LoginPageProps {
   onLogin: (user: DemoUser) => void;
@@ -8,20 +14,32 @@ interface LoginPageProps {
 
 export function LoginPage({ onLogin }: LoginPageProps) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
-  const [role, setRole] = useState<'participant' | 'admin'>('participant');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const displayName =
-      name.trim() ||
-      (role === 'admin' ? 'Event Desk Admin' : 'Aarav Mehta');
-    const displayEmail =
-      email.trim() ||
-      (role === 'admin' ? 'event.desk.official@gmail.com' : 'aarav.mehta@example.com');
-    onLogin({ name: displayName, email: displayEmail, role });
+    setError('');
+    setLoading(true);
+    try {
+      const res =
+        mode === 'login'
+          ? await loginApi(email.trim(), password)
+          : await registerApi(name.trim(), email.trim(), password);
+      setStoredToken(res.token);
+      onLogin(toDemoUser(res.user));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to sign in. Make sure the backend server is running.'
+      );
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -45,8 +63,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
               {mode === 'login' ? 'Sign in to Event Desk' : 'Create your account'}
             </h1>
             <p className="mt-1 text-xs text-brand-body">
-              Access your events, offer letters, certificates, and organizer
-              tools.
+              Connected securely to your Event Desk database.
             </p>
           </div>
 
@@ -54,55 +71,41 @@ export function LoginPage({ onLogin }: LoginPageProps) {
           <div className="mt-6 grid grid-cols-2 rounded-xl bg-brand-surface p-1 text-xs font-semibold">
             <button
               type="button"
-              onClick={() => setMode('login')}
-              className={`rounded-lg py-2 transition-all ${
+              onClick={() => {
+                setMode('login');
+                setError('');
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition-all ${
                 mode === 'login'
                   ? 'bg-white text-brand-heading shadow-sm'
                   : 'text-brand-body'
               }`}
             >
+              <ShieldCheck className="h-3.5 w-3.5" />
               Login
             </button>
             <button
               type="button"
-              onClick={() => setMode('signup')}
-              className={`rounded-lg py-2 transition-all ${
+              onClick={() => {
+                setMode('signup');
+                setError('');
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 transition-all ${
                 mode === 'signup'
                   ? 'bg-white text-brand-heading shadow-sm'
                   : 'text-brand-body'
               }`}
             >
+              <User className="h-3.5 w-3.5" />
               Sign Up
             </button>
           </div>
 
-          {/* Role Switcher */}
-          <div className="mt-4 grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => setRole('participant')}
-              className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-all ${
-                role === 'participant'
-                  ? 'border-brand-primary bg-brand-surface text-brand-primary'
-                  : 'border-brand-border bg-white text-brand-body hover:bg-brand-surface/50'
-              }`}
-            >
-              <User className="h-3.5 w-3.5" />
-              Participant
-            </button>
-            <button
-              type="button"
-              onClick={() => setRole('admin')}
-              className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-all ${
-                role === 'admin'
-                  ? 'border-brand-magenta bg-brand-magenta/5 text-brand-magenta'
-                  : 'border-brand-border bg-white text-brand-body hover:bg-brand-surface/50'
-              }`}
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Organizer / Admin
-            </button>
-          </div>
+          {error && (
+            <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+              {error}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-3.5">
             {mode === 'signup' && (
@@ -154,25 +157,36 @@ export function LoginPage({ onLogin }: LoginPageProps) {
                 id="auth-pass"
                 type="password"
                 required
+                minLength={mode === 'signup' ? 8 : 1}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
+                placeholder={mode === 'signup' ? 'Minimum 8 characters' : '••••••••'}
                 className="mt-1 w-full rounded-xl border border-brand-border bg-brand-surface/40 px-3.5 py-2.5 text-sm text-brand-heading focus:border-brand-primary focus:bg-white focus:outline-none"
               />
             </div>
 
             <button
               type="submit"
-              className="group mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-brand px-5 py-3 text-sm font-semibold text-white shadow-glow hover:opacity-95"
+              disabled={loading}
+              className="group mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-brand px-5 py-3 text-sm font-semibold text-white shadow-glow transition-opacity hover:opacity-95 disabled:opacity-60"
             >
-              {mode === 'login' ? 'Continue to Portal' : 'Create Account'}
-              <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+              {loading ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Connecting...
+                </>
+              ) : (
+                <>
+                  {mode === 'login' ? 'Sign In' : 'Create Account'}
+                  <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
+                </>
+              )}
             </button>
           </form>
 
           <p className="mt-5 text-center text-[11px] text-brand-body">
-            Interactive preview portal — enter any email &amp; password to
-            explore the {role === 'admin' ? 'Admin Panel' : 'User Dashboard'}.
+            New accounts are created as Participant. Admin &amp; Developer
+            roles are verified directly against Turso.
           </p>
         </div>
       </div>

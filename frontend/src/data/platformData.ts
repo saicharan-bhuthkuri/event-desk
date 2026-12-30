@@ -1,5 +1,5 @@
 export type EventStatus = 'Upcoming' | 'Ongoing' | 'Past';
-export type EventType = 'Hackathon' | 'Workshop' | 'Program' | 'Summit';
+export type EventType = 'Hackathon' | 'Workshop' | 'FDP' | 'Program' | 'Summit';
 
 export interface EventItem {
   slug: string;
@@ -11,6 +11,12 @@ export interface EventItem {
   location: string;
   fee: string;
   summary: string;
+  bannerUrl?: string;
+  pdfUrl?: string;
+  pdfName?: string;
+  whatsappGroupLink?: string;
+  whatsappNotice?: string;
+  declarationText?: string;
   problemStatements: { code: string; title: string; track: string }[];
   schedule: { time: string; activity: string; venue: string }[];
   rules: string[];
@@ -42,7 +48,7 @@ export interface VerifiedCredential {
 export interface DemoUser {
   name: string;
   email: string;
-  role: 'participant' | 'admin';
+  role: 'participant' | 'admin' | 'developer';
 }
 
 export const INITIAL_EVENTS: EventItem[] = [

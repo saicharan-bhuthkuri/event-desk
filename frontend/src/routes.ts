@@ -2,6 +2,7 @@ export type PageRoute =
   | 'home'
   | 'events'
   | 'event-detail'
+  | 'event-register'
   | 'circulars'
   | 'verify'
   | 'features'
@@ -59,8 +60,12 @@ export function parseRouteFromHash(): ParsedRoute {
 
   const lower = raw.toLowerCase();
   if (lower.startsWith('events/')) {
-    const slug = raw.slice('events/'.length).trim();
-    if (slug) return { route: 'event-detail', param: slug };
+    const rest = raw.slice('events/'.length).trim();
+    if (rest.toLowerCase().endsWith('/register')) {
+      const slug = rest.slice(0, -'/register'.length).trim();
+      if (slug) return { route: 'event-register', param: slug };
+    }
+    if (rest) return { route: 'event-detail', param: rest };
     return { route: 'events' };
   }
 
@@ -73,5 +78,6 @@ export function parseRouteFromHash(): ParsedRoute {
 export function routeToHash(route: PageRoute, param?: string): string {
   if (route === 'home') return '#/';
   if (route === 'event-detail' && param) return `#/events/${param}`;
+  if (route === 'event-register' && param) return `#/events/${param}/register`;
   return `#/${route}`;
 }

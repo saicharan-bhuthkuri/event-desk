@@ -32,8 +32,8 @@ export function Footer({ onNavigate }: FooterProps) {
               </span>
             </button>
             <p className="mt-4 max-w-xs text-sm leading-relaxed text-brand-body">
-              One unified platform for events, hackathons, circulars,
-              check-ins, verified certificates, and offer letters.
+              One unified platform for events, hackathons, FDPs, workshops,
+              registrations, and live desk operations.
             </p>
             <div className="mt-5 inline-flex items-center gap-2 text-sm text-brand-body">
               <Mail className="h-4 w-4 text-brand-primary" />
@@ -118,24 +118,6 @@ export function Footer({ onNavigate }: FooterProps) {
                 <li>
                   <button
                     type="button"
-                    onClick={() => onNavigate('circulars')}
-                    className="transition-colors hover:text-brand-heading"
-                  >
-                    Circulars
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('verify')}
-                    className="transition-colors hover:text-brand-heading"
-                  >
-                    Verify Credential
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
                     onClick={() => onNavigate('live-desk')}
                     className="transition-colors hover:text-brand-heading"
                   >
@@ -194,7 +176,7 @@ export function Footer({ onNavigate }: FooterProps) {
         <div className="mt-12 flex flex-col items-center justify-between gap-3 border-t border-brand-border pt-6 text-xs text-brand-body sm:flex-row">
           <p>&copy; {CURRENT_YEAR} Event Desk. All rights reserved.</p>
           <p className="font-mono text-[11px] text-brand-body/80">
-            Events · Circulars · Certificates · Offer Letters
+            Events · Hackathons · FDPs · Workshops
           </p>
         </div>
       </div>
