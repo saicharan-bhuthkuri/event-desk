@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import express, { type Response } from 'express';
+import express, {
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
 import cors from 'cors';
 import { db, initializeDatabase } from './db.js';
 import {
@@ -15,12 +17,50 @@ import {
   type AuthedRequest,
   type UserRole,
 } from './auth.js';
+import {
+  authIpRateLimiter,
+  authedRateLimiter,
+  checkAccountBackoff,
+  clearAccountBackoff,
+  publicRateLimiter,
+  recordAccountFailure,
+} from './rateLimit.js';
+import {
+  isValidCredentialId,
+  isValidSlug,
+  isValidUuid,
+  validateCircularBody,
+  validateCredentialBody,
+  validateEventBody,
+  validateEventRegistrationBody,
+  validateLoginBody,
+  validateRegisterBody,
+  validateUploadBody,
+  validateUserPatchBody,
+} from './validation.js';
+import { resolveSafeUpload, validateAndSaveUpload } from './uploads.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
 const CORS_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:5173';
-const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || '15mb';
+
+// Remove Express fingerprint header
+app.disable('x-powered-by');
+
+// Trust proxy when deployed behind a reverse proxy (configurable)
+if (process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1') {
+  app.set('trust proxy', 1);
+}
+
+// Baseline security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 
 app.use(
   cors({
@@ -28,89 +68,109 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: '15mb' }));
-app.use('/api/uploads', express.static(UPLOADS_DIR));
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
-const ALLOWED_MIME: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'application/pdf': 'pdf',
-};
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+// Hardened file download/preview endpoint (never executes uploaded content)
+app.get('/api/uploads/:filename', publicRateLimiter, (req, res: Response) => {
+  const filename = String(req.params.filename || '');
+  const resolved = resolveSafeUpload(filename);
+  if (!resolved) {
+    res.status(404).json({ error: 'File not found.' });
+    return;
+  }
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Content-Type', resolved.typeInfo.mime);
+  res.setHeader(
+    'Content-Disposition',
+    `${resolved.typeInfo.disposition}; filename="${filename}"`
+  );
+  res.sendFile(resolved.fullPath);
+});
 
 // Upload event banner image or PDF document (Admin & Developer only)
 app.post(
   '/api/upload',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
   (req, res: Response) => {
-    const dataUrl = String(req.body?.dataUrl ?? '');
-    const originalName = String(req.body?.fileName ?? 'file').trim();
-    const match = /^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/.exec(dataUrl);
-
-    if (!match) {
-      res.status(400).json({ error: 'Invalid file payload.' });
+    const parsed = validateUploadBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
       return;
     }
 
-    const mime = match[1].toLowerCase();
-    const ext = ALLOWED_MIME[mime];
-    if (!ext) {
-      res.status(400).json({
-        error: 'Only PNG, JPG, WEBP, GIF images and PDF files are allowed.',
-      });
+    const saved = validateAndSaveUpload(parsed.data.dataUrl);
+    if (!saved.ok) {
+      res.status(saved.status).json({ error: saved.error });
       return;
     }
-
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length > 8 * 1024 * 1024) {
-      res.status(413).json({ error: 'File must be 8 MB or smaller.' });
-      return;
-    }
-
-    const storedName = `${crypto.randomUUID()}.${ext}`;
-    fs.writeFileSync(path.join(UPLOADS_DIR, storedName), buffer);
 
     res.status(201).json({
-      url: `/api/uploads/${storedName}`,
-      fileName: originalName,
-      mime,
-      size: buffer.length,
+      url: `/api/uploads/${saved.storedName}`,
+      fileName: parsed.data.fileName,
+      mime: saved.mime,
+      size: saved.size,
     });
   }
 );
 
 // Health check
-app.get('/api/health', async (_req, res: Response) => {
-  try {
-    await db.execute('SELECT 1');
-    res.json({ status: 'ok', database: 'turso', timestamp: new Date().toISOString() });
-  } catch (err) {
-    console.error('Health check failed:', err);
-    res.status(503).json({ status: 'error', database: 'unreachable' });
-  }
-});
+app.get(
+  '/api/health',
+  publicRateLimiter,
+  asyncHandler(async (_req, res: Response) => {
+    try {
+      await db.execute('SELECT 1');
+      res.json({
+        status: 'ok',
+        database: 'connected',
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[health] Database connectivity error:', err);
+      res.status(503).json({ status: 'error', error: 'Service temporarily unavailable.' });
+    }
+  })
+);
 
 // Public Registration (always creates 'participant' — never 'admin' or 'developer')
-app.post('/api/auth/register', async (req, res: Response) => {
-  const fullName = String(req.body?.fullName ?? '').trim();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
+app.post(
+  '/api/auth/register',
+  authIpRateLimiter,
+  asyncHandler(async (req, res: Response) => {
+    const parsed = validateRegisterBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
 
-  if (!fullName || !email || password.length < 8) {
-    res.status(400).json({
-      error: 'Full name, valid email, and password (min 8 characters) are required.',
-    });
-    return;
-  }
+    const { fullName, email, password } = parsed.data;
+    const backoff = checkAccountBackoff(email);
+    if (!backoff.allowed) {
+      res.setHeader('Retry-After', String(backoff.retryAfterSec));
+      res.status(429).json({
+        error: `Too many attempts for this email. Please retry in ${backoff.retryAfterSec}s.`,
+      });
+      return;
+    }
 
-  try {
     const existing = await db.execute({
       sql: `SELECT id FROM users WHERE email = ?`,
       args: [email],
     });
     if (existing.rows.length > 0) {
+      recordAccountFailure(email);
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
@@ -122,28 +182,36 @@ app.post('/api/auth/register', async (req, res: Response) => {
       args: [id, fullName, email, hashPassword(password)],
     });
 
+    clearAccountBackoff(email);
     const token = await createSession(id);
     res.status(201).json({
       token,
       user: { id, fullName, email, role: 'participant', isProtected: false },
     });
-  } catch (err) {
-    console.error('Register error:', err);
-    res.status(500).json({ error: 'Registration failed.' });
-  }
-});
+  })
+);
 
-// Login
-app.post('/api/auth/login', async (req, res: Response) => {
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const password = String(req.body?.password ?? '');
+// Login (per-IP + per-account exponential backoff, never hard lockout)
+app.post(
+  '/api/auth/login',
+  authIpRateLimiter,
+  asyncHandler(async (req, res: Response) => {
+    const parsed = validateLoginBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
 
-  if (!email || !password) {
-    res.status(400).json({ error: 'Email and password are required.' });
-    return;
-  }
+    const { email, password } = parsed.data;
+    const backoff = checkAccountBackoff(email);
+    if (!backoff.allowed) {
+      res.setHeader('Retry-After', String(backoff.retryAfterSec));
+      res.status(429).json({
+        error: `Too many failed login attempts. Please wait ${backoff.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
 
-  try {
     const result = await db.execute({
       sql: `SELECT id, full_name, email, password_hash, role, is_protected
             FROM users WHERE email = ?`,
@@ -152,10 +220,12 @@ app.post('/api/auth/login', async (req, res: Response) => {
 
     const row = result.rows[0];
     if (!row || !verifyPassword(password, String(row.password_hash))) {
+      recordAccountFailure(email);
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
+    clearAccountBackoff(email);
     const userId = String(row.id);
     const token = await createSession(userId);
     res.json({
@@ -168,31 +238,39 @@ app.post('/api/auth/login', async (req, res: Response) => {
         isProtected: Number(row.is_protected) === 1,
       },
     });
-  } catch (err) {
-    console.error('Login error:', err);
-    res.status(500).json({ error: 'Login failed.' });
-  }
-});
+  })
+);
 
 // Current authenticated user
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({ user: req.user });
-});
+app.get(
+  '/api/auth/me',
+  requireAuth,
+  authedRateLimiter,
+  (req: AuthedRequest, res: Response) => {
+    res.json({ user: req.user });
+  }
+);
 
 // Logout
-app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res: Response) => {
-  if (req.sessionTokenHash) {
-    await deleteSession(req.sessionTokenHash);
-  }
-  res.json({ ok: true });
-});
+app.post(
+  '/api/auth/logout',
+  requireAuth,
+  authedRateLimiter,
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    if (req.sessionTokenHash) {
+      await deleteSession(req.sessionTokenHash);
+    }
+    res.json({ ok: true });
+  })
+);
 
 // --- User Management (Admin & Developer only, strict Developer protection) ---
 app.get(
   '/api/users',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (_req, res: Response) => {
+  asyncHandler(async (_req, res: Response) => {
     const result = await db.execute(
       `SELECT id, full_name, email, role, is_protected, created_at FROM users ORDER BY created_at DESC`
     );
@@ -206,15 +284,27 @@ app.get(
         createdAt: String(r.created_at),
       })),
     });
-  }
+  })
 );
 
 app.patch(
   '/api/users/:id',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const targetId = String(req.params.id);
+    if (!isValidUuid(targetId)) {
+      res.status(400).json({ error: 'Invalid user ID format.' });
+      return;
+    }
+
+    const parsed = validateUserPatchBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
     const targetRes = await db.execute({
       sql: `SELECT id, role, is_protected FROM users WHERE id = ?`,
       args: [targetId],
@@ -231,7 +321,6 @@ app.patch(
       is_protected: Number(target.is_protected),
     });
 
-    // Protected Developer accounts can NEVER be modified by another user
     if (isProtected && req.user?.id !== targetId) {
       res.status(403).json({
         error: 'Protected Developer account cannot be modified by other users.',
@@ -239,7 +328,7 @@ app.patch(
       return;
     }
 
-    const nextRole = req.body?.role ? String(req.body.role) : undefined;
+    const { fullName, role: nextRole } = parsed.data;
     if (nextRole) {
       if (isProtected && nextRole !== 'developer') {
         res.status(403).json({
@@ -253,32 +342,33 @@ app.patch(
         });
         return;
       }
-      if (!['participant', 'admin', 'developer'].includes(nextRole)) {
-        res.status(400).json({ error: 'Invalid role.' });
-        return;
-      }
     }
 
-    const fullName = req.body?.fullName ? String(req.body.fullName).trim() : null;
     await db.execute({
       sql: `UPDATE users
             SET full_name = COALESCE(?, full_name),
                 role = COALESCE(?, role),
                 updated_at = datetime('now')
             WHERE id = ?`,
-      args: [fullName, nextRole ?? null, targetId],
+      args: [fullName ?? null, nextRole ?? null, targetId],
     });
 
     res.json({ ok: true });
-  }
+  })
 );
 
 app.delete(
   '/api/users/:id',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req: AuthedRequest, res: Response) => {
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
     const targetId = String(req.params.id);
+    if (!isValidUuid(targetId)) {
+      res.status(400).json({ error: 'Invalid user ID format.' });
+      return;
+    }
+
     const targetRes = await db.execute({
       sql: `SELECT id, role, is_protected FROM users WHERE id = ?`,
       args: [targetId],
@@ -304,43 +394,42 @@ app.delete(
 
     await db.execute({ sql: `DELETE FROM users WHERE id = ?`, args: [targetId] });
     res.json({ ok: true });
-  }
+  })
 );
 
 // --- Events ---
-app.get('/api/events', async (_req, res: Response) => {
-  const result = await db.execute(
-    `SELECT * FROM events ORDER BY created_at DESC`
-  );
-  res.json({ events: result.rows });
-});
+app.get(
+  '/api/events',
+  publicRateLimiter,
+  asyncHandler(async (_req, res: Response) => {
+    const result = await db.execute(
+      `SELECT * FROM events ORDER BY created_at DESC`
+    );
+    res.json({ events: result.rows });
+  })
+);
 
 app.post(
   '/api/events',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
-    const title = String(req.body?.title ?? '').trim();
-    const type = String(req.body?.type ?? 'Hackathon');
-    const status = String(req.body?.status ?? 'Upcoming');
-    const eventDate = String(req.body?.date ?? '').trim();
-    const mode = String(req.body?.mode ?? 'Hybrid');
-    const location = String(req.body?.location ?? '').trim();
-    const fee = String(req.body?.fee ?? 'Free');
-    const summary = String(req.body?.summary ?? '').trim();
-
-    if (!title || !eventDate || !location) {
-      res.status(400).json({ error: 'Title, date, and location are required.' });
+  asyncHandler(async (req, res: Response) => {
+    const parsed = validateEventBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
       return;
     }
 
-    const slug =
+    const { title, type, status, date, mode, location, fee, summary, details } =
+      parsed.data;
+
+    const slugBase =
       title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') +
-      '-' +
-      Date.now().toString().slice(-4);
+        .replace(/^-|-$/g, '') || 'event';
+    const slug = `${slugBase}-${Date.now().toString().slice(-4)}`;
     const id = crypto.randomUUID();
 
     await db.execute({
@@ -353,26 +442,38 @@ app.post(
         title,
         type,
         status,
-        eventDate,
+        date,
         mode,
         location,
         fee,
         summary,
-        JSON.stringify(req.body?.details ?? {}),
+        JSON.stringify(details),
       ],
     });
 
     res.status(201).json({ id, slug });
-  }
+  })
 );
 
 // Update an existing event (Admin & Developer only)
 app.put(
   '/api/events/:slug',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
+  asyncHandler(async (req, res: Response) => {
     const slug = String(req.params.slug);
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid event slug format.' });
+      return;
+    }
+
+    const parsed = validateEventBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
     const existing = await db.execute({
       sql: `SELECT id, details_json FROM events WHERE slug = ?`,
       args: [slug],
@@ -380,20 +481,6 @@ app.put(
     const row = existing.rows[0];
     if (!row) {
       res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-
-    const title = String(req.body?.title ?? '').trim();
-    const type = String(req.body?.type ?? 'Hackathon');
-    const status = String(req.body?.status ?? 'Upcoming');
-    const eventDate = String(req.body?.date ?? '').trim();
-    const mode = String(req.body?.mode ?? 'Hybrid');
-    const location = String(req.body?.location ?? '').trim();
-    const fee = String(req.body?.fee ?? 'Free');
-    const summary = String(req.body?.summary ?? '').trim();
-
-    if (!title || !eventDate || !location) {
-      res.status(400).json({ error: 'Title, date, and location are required.' });
       return;
     }
 
@@ -407,12 +494,8 @@ app.put(
       prevDetails = {};
     }
 
-    const mergedDetails = {
-      ...prevDetails,
-      ...(typeof req.body?.details === 'object' && req.body.details
-        ? req.body.details
-        : {}),
-    };
+    const { title, type, status, date, mode, location, fee, summary, details } =
+      parsed.data;
 
     await db.execute({
       sql: `UPDATE events
@@ -430,72 +513,65 @@ app.put(
         title,
         type,
         status,
-        eventDate,
+        date,
         mode,
         location,
         fee,
         summary,
-        JSON.stringify(mergedDetails),
+        JSON.stringify({ ...prevDetails, ...details }),
         slug,
       ],
     });
 
     res.json({ ok: true, slug });
-  }
+  })
 );
 
 // Delete an event (Admin & Developer only)
 app.delete(
   '/api/events/:slug',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
+  asyncHandler(async (req, res: Response) => {
     const slug = String(req.params.slug);
+    if (!isValidSlug(slug)) {
+      res.status(400).json({ error: 'Invalid event slug format.' });
+      return;
+    }
     await db.execute({ sql: `DELETE FROM events WHERE slug = ?`, args: [slug] });
     res.json({ ok: true });
-  }
+  })
 );
 
-// --- Event Registration (Full Dynamic Form — Public or Authenticated) ---
-app.post('/api/events/:slug/register-form', async (req, res: Response) => {
-  const eventSlug = String(req.params.slug).trim();
-  const fullName = String(req.body?.fullName ?? '').trim();
-  const email = String(req.body?.email ?? '').trim().toLowerCase();
-  const mobileNumber = String(req.body?.mobileNumber ?? '').trim();
-  const gender = String(req.body?.gender ?? '').trim();
-  const dateOfBirth = String(req.body?.dateOfBirth ?? '').trim();
-  const qualification = String(req.body?.qualification ?? '').trim();
-  const institution = String(req.body?.institution ?? '').trim();
-  const department = String(req.body?.department ?? '').trim();
-  const designation = String(req.body?.designation ?? '').trim();
-  const experience = String(req.body?.experience ?? '').trim();
-  const whatsappConfirmed = Boolean(req.body?.whatsappConfirmed);
-  const declarationConfirmed = Boolean(req.body?.declarationConfirmed);
+// --- Event Registration (Full Dynamic Form — Public) ---
+app.post(
+  '/api/events/:slug/register-form',
+  publicRateLimiter,
+  asyncHandler(async (req, res: Response) => {
+    const eventSlug = String(req.params.slug).trim();
+    if (!isValidSlug(eventSlug)) {
+      res.status(400).json({ error: 'Invalid event slug format.' });
+      return;
+    }
 
-  if (
-    !fullName ||
-    !email ||
-    !mobileNumber ||
-    !gender ||
-    !dateOfBirth ||
-    !qualification ||
-    !institution ||
-    !department ||
-    !designation ||
-    !experience
-  ) {
-    res.status(400).json({ error: 'All registration fields are required.' });
-    return;
-  }
+    const parsed = validateEventRegistrationBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
 
-  if (!whatsappConfirmed || !declarationConfirmed) {
-    res.status(400).json({
-      error: 'Both confirmation checkboxes are required to submit registration.',
+    // Confirm event exists before inserting
+    const eventCheck = await db.execute({
+      sql: `SELECT id FROM events WHERE slug = ?`,
+      args: [eventSlug],
     });
-    return;
-  }
+    if (eventCheck.rows.length === 0) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
 
-  try {
+    const d = parsed.data;
     const id = crypto.randomUUID();
     await db.execute({
       sql: `INSERT INTO registrations (
@@ -506,32 +582,36 @@ app.post('/api/events/:slug/register-form', async (req, res: Response) => {
       args: [
         id,
         eventSlug,
-        fullName,
-        email,
-        mobileNumber,
-        gender,
-        dateOfBirth,
-        qualification,
-        institution,
-        department,
-        designation,
-        experience,
+        d.fullName,
+        d.email,
+        d.mobileNumber,
+        d.gender,
+        d.dateOfBirth,
+        d.qualification,
+        d.institution,
+        d.department,
+        d.designation,
+        d.experience,
       ],
     });
+
     res.status(201).json({ ok: true, id, eventSlug, status: 'Confirmed' });
-  } catch (err) {
-    console.error('Event registration error:', err);
-    res.status(500).json({ error: 'Failed to submit registration.' });
-  }
-});
+  })
+);
 
 // List ALL registrations across events (Admin & Developer only)
 app.get(
   '/api/registrations',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
+  asyncHandler(async (req, res: Response) => {
     const eventSlug = String(req.query?.eventSlug ?? '').trim();
+    if (eventSlug && !isValidSlug(eventSlug)) {
+      res.status(400).json({ error: 'Invalid event slug filter.' });
+      return;
+    }
+
     const sql = eventSlug
       ? `SELECT r.id, r.event_slug, COALESCE(e.title, r.event_slug) AS event_title,
                 r.full_name, r.email, r.mobile_number, r.gender, r.date_of_birth,
@@ -555,16 +635,22 @@ app.get(
       eventSlug ? { sql, args: [eventSlug] } : sql
     );
     res.json({ registrations: result.rows });
-  }
+  })
 );
 
 // List registrations for an event (Admin & Developer only)
 app.get(
   '/api/events/:slug/registrations',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
+  asyncHandler(async (req, res: Response) => {
     const eventSlug = String(req.params.slug).trim();
+    if (!isValidSlug(eventSlug)) {
+      res.status(400).json({ error: 'Invalid event slug format.' });
+      return;
+    }
+
     const result = await db.execute({
       sql: `SELECT id, event_slug, full_name, email, mobile_number, gender,
                    date_of_birth, qualification, institution, department,
@@ -575,47 +661,56 @@ app.get(
       args: [eventSlug],
     });
     res.json({ registrations: result.rows });
-  }
+  })
 );
 
 // --- Event Registration (Legacy Quick Authenticated) ---
 app.post(
   '/api/events/:slug/register',
   requireAuth,
-  async (req: AuthedRequest, res: Response) => {
-    const eventSlug = String(req.params.slug);
+  authedRateLimiter,
+  asyncHandler(async (req: AuthedRequest, res: Response) => {
+    const eventSlug = String(req.params.slug).trim();
+    if (!isValidSlug(eventSlug)) {
+      res.status(400).json({ error: 'Invalid event slug format.' });
+      return;
+    }
     await db.execute({
       sql: `INSERT OR IGNORE INTO registrations (id, event_slug, user_id, status)
             VALUES (?, ?, ?, 'Confirmed')`,
       args: [crypto.randomUUID(), eventSlug, req.user!.id],
     });
     res.status(201).json({ ok: true, eventSlug });
-  }
+  })
 );
 
 // --- Circulars ---
-app.get('/api/circulars', async (_req, res: Response) => {
-  const result = await db.execute(
-    `SELECT * FROM circulars ORDER BY created_at DESC`
-  );
-  res.json({ circulars: result.rows });
-});
+app.get(
+  '/api/circulars',
+  publicRateLimiter,
+  asyncHandler(async (_req, res: Response) => {
+    const result = await db.execute(
+      `SELECT * FROM circulars ORDER BY created_at DESC`
+    );
+    res.json({ circulars: result.rows });
+  })
+);
 
 app.post(
   '/api/circulars',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
-    const title = String(req.body?.title ?? '').trim();
-    const category = String(req.body?.category ?? 'Announcement');
-    const summary = String(req.body?.summary ?? '').trim();
-    if (!title || !summary) {
-      res.status(400).json({ error: 'Title and summary are required.' });
+  asyncHandler(async (req, res: Response) => {
+    const parsed = validateCircularBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
       return;
     }
 
+    const { title, category, summary, body } = parsed.data;
     const id = crypto.randomUUID();
-    const refNo = `ED/CIR/${new Date().getFullYear()}/${Math.floor(100 + Math.random() * 899)}`;
+    const refNo = `ED/CIR/${new Date().getFullYear()}/${crypto.randomInt(100, 999)}`;
     const publishedDate = new Date().toLocaleDateString('en-US', {
       month: 'short',
       day: '2-digit',
@@ -625,85 +720,83 @@ app.post(
     await db.execute({
       sql: `INSERT INTO circulars (id, ref_no, title, category, published_date, summary, body_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        id,
-        refNo,
-        title,
-        category,
-        publishedDate,
-        summary,
-        JSON.stringify(Array.isArray(req.body?.body) ? req.body.body : [summary]),
-      ],
+      args: [id, refNo, title, category, publishedDate, summary, JSON.stringify(body)],
     });
 
     res.status(201).json({ id, refNo, publishedDate });
-  }
+  })
 );
 
 // --- Public Credential Verification (Certificates & Offer Letters) ---
-app.get('/api/verify/:id', async (req, res: Response) => {
-  const id = String(req.params.id).trim();
-  const result = await db.execute({
-    sql: `SELECT id, kind, holder_name, program, role_or_award, issued_date, status, issuer
-          FROM credentials WHERE UPPER(id) = UPPER(?)`,
-    args: [id],
-  });
+app.get(
+  '/api/verify/:id',
+  publicRateLimiter,
+  asyncHandler(async (req, res: Response) => {
+    const id = String(req.params.id).trim();
+    if (!isValidCredentialId(id)) {
+      res.status(400).json({ verified: false, error: 'Invalid credential ID format.' });
+      return;
+    }
 
-  const row = result.rows[0];
-  if (!row) {
-    res.status(404).json({ verified: false, error: 'Credential not found.' });
-    return;
-  }
+    const result = await db.execute({
+      sql: `SELECT id, kind, holder_name, program, role_or_award, issued_date, status, issuer
+            FROM credentials WHERE UPPER(id) = UPPER(?)`,
+      args: [id],
+    });
 
-  res.json({
-    verified: String(row.status) === 'Valid',
-    credential: {
-      id: String(row.id),
-      kind: String(row.kind),
-      holderName: String(row.holder_name),
-      program: String(row.program),
-      roleOrAward: String(row.role_or_award),
-      issuedDate: String(row.issued_date),
-      status: String(row.status),
-      issuer: String(row.issuer),
-    },
-  });
-});
+    const row = result.rows[0];
+    if (!row) {
+      res.status(404).json({ verified: false, error: 'Credential not found.' });
+      return;
+    }
+
+    res.json({
+      verified: String(row.status) === 'Valid',
+      credential: {
+        id: String(row.id),
+        kind: String(row.kind),
+        holderName: String(row.holder_name),
+        program: String(row.program),
+        roleOrAward: String(row.role_or_award),
+        issuedDate: String(row.issued_date),
+        status: String(row.status),
+        issuer: String(row.issuer),
+      },
+    });
+  })
+);
 
 // List all issued credentials (Admin & Developer only)
 app.get(
   '/api/credentials',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (_req, res: Response) => {
+  asyncHandler(async (_req, res: Response) => {
     const result = await db.execute(
       `SELECT id, kind, holder_name, email, program, role_or_award, issued_date, status, issuer
        FROM credentials ORDER BY created_at DESC`
     );
     res.json({ credentials: result.rows });
-  }
+  })
 );
 
 // Issue new Certificate or Offer Letter (Admin & Developer only)
 app.post(
   '/api/credentials',
   requireAuth,
+  authedRateLimiter,
   requireRoles('admin', 'developer'),
-  async (req, res: Response) => {
-    const kind =
-      req.body?.kind === 'Offer Letter' ? 'Offer Letter' : 'Certificate';
-    const holderName = String(req.body?.holderName ?? '').trim();
-    const email = String(req.body?.email ?? '').trim().toLowerCase();
-    const program = String(req.body?.program ?? '').trim();
-    const roleOrAward = String(req.body?.roleOrAward ?? 'Verified Completion').trim();
-
-    if (!holderName || !program) {
-      res.status(400).json({ error: 'Holder name and program are required.' });
+  asyncHandler(async (req, res: Response) => {
+    const parsed = validateCredentialBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
       return;
     }
 
+    const { kind, holderName, email, program, roleOrAward } = parsed.data;
     const prefix = kind === 'Offer Letter' ? 'ED-OFFER' : 'ED-CERT';
-    const id = `${prefix}-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 8999)}`;
+    const id = `${prefix}-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`;
     const issuedDate = new Date().toLocaleDateString('en-US', {
       month: 'short',
       day: '2-digit',
@@ -716,9 +809,45 @@ app.post(
       args: [id, kind, holderName, email, program, roleOrAward, issuedDate],
     });
 
-    res.status(201).json({ id, kind, holderName, program, roleOrAward, issuedDate, status: 'Valid' });
-  }
+    res.status(201).json({
+      id,
+      kind,
+      holderName,
+      program,
+      roleOrAward,
+      issuedDate,
+      status: 'Valid',
+    });
+  })
 );
+
+// 404 handler for unknown API routes
+app.use('/api', (_req, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Centralized error handler — never leak stack traces, paths, or raw DB errors
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  const errorObj = err as { type?: string; status?: number; message?: string };
+
+  if (errorObj?.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'Invalid JSON payload.' });
+    return;
+  }
+
+  if (errorObj?.type === 'entity.too.large') {
+    res.status(413).json({ error: 'Request payload is too large.' });
+    return;
+  }
+
+  const requestId = crypto.randomUUID().slice(0, 8);
+  console.error(`[error:${requestId}] ${req.method} ${req.path}:`, err);
+
+  res.status(500).json({
+    error: 'An internal server error occurred. Please try again later.',
+    requestId,
+  });
+});
 
 async function start(): Promise<void> {
   await initializeDatabase();

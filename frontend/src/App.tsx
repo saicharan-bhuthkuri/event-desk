@@ -202,7 +202,10 @@ export default function App() {
             <EventsPage
               events={events}
               loading={eventsLoading}
-              error={eventsError || 'Event not found in database.'}
+              error={
+                eventsError ||
+                'That event could not be found. It may have been removed or the link may be outdated.'
+              }
               onSelectEvent={(slug) => navigate('event-detail', slug)}
               onRegisterEvent={(slug) => navigate('event-register', slug)}
             />
@@ -224,7 +227,10 @@ export default function App() {
             <EventsPage
               events={events}
               loading={eventsLoading}
-              error={eventsError || 'Event not found in database.'}
+              error={
+                eventsError ||
+                'That event could not be found. It may have been removed or the link may be outdated.'
+              }
               onSelectEvent={(slug) => navigate('event-detail', slug)}
               onRegisterEvent={(slug) => navigate('event-register', slug)}
             />
